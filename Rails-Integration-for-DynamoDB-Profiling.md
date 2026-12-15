@@ -1,311 +1,309 @@
-Inspired by the riak integration, I wanted to have better overviews for my non-Activerecord app about what queries are actually being issued:
+This initializer shows each `Aws::DynamoDB::Client` call made in the thread or fiber that serves a profiled page as its own step in the MiniProfiler timeline and as one row in the SQL summary, labeled with the operation, table, key and query expression. Without it, DynamoDB calls show up at best as anonymous HTTP time, so you cannot tell how many calls a request makes or which of them are slow. It also covers aws-record and any other library built on `Aws::DynamoDB::Client`.
 
+## Requirements
+
+Tested with:
+
+- Ruby 4.0
+- rack-mini-profiler 5.0.2
+- aws-sdk-dynamodb 1.188.0 (aws-sdk-core 3.275.0)
+
+The code uses no Rails API; it logs through `Rails.logger` when Rails is loaded, else to stderr. It adds a plugin to `Aws::DynamoDB::Client`, so the file must run after aws-sdk-dynamodb is loaded (Bundler does this unless the gem is `require: false`), and the plugin applies only to clients created after it runs. Rails loads initializers in alphabetical order, so give this file a name that sorts before any initializer that builds a DynamoDB client, for example `config/initializers/00_dynamodb_profiler.rb`. rack-mini-profiler may load before or after it.
+
+Use rack-mini-profiler 5.0.2 or later. Older versions render step names as raw HTML, and these step names contain key and query values.
+
+## What you see
+
+Timeline steps (the timeline shortens step names to 45 characters and shows the full name on hover):
+
+```text
+DynamoDB: query orders index:by_customer (customer_id = "c-1" AND created_at > 1700000000; status = "open")
+DynamoDB: transact_write_items users, orders [put:id=1, update:id=o-9, delete:id=o-8, condition_check:id=2]
 ```
-# config/initializers/dynamodb_profiler.rb
 
-# Instrument Aws::DynamoDB::Client calls so they appear in Rack::MiniProfiler's SQL Summary.
-# Works transparently with aws-record because aws-record uses Aws::DynamoDB::Client internally.
+SQL summary rows (the full label, plus response size, retries or error; these sizes come from small test responses):
 
-begin
-  require 'rack-mini-profiler'
-rescue LoadError
-  # Rack::MiniProfiler not present; no-op.
-end
+```text
+query orders (customer_id = "c-1") [next page] [62 bytes]
+get_item users (id=42) [26 bytes, retries:1]
+get_item archive (id=1) [error:Aws::DynamoDB::Errors::ResourceNotFoundException]
+```
 
-begin
-  require 'aws-sdk-dynamodb'
-rescue LoadError
-  # AWS SDK not present; no-op. The patch only applies when Aws::DynamoDB::Client exists.
-end
+## Setup
 
-require 'json'
+`config/initializers/00_dynamodb_profiler.rb`:
 
-if defined?(::Rack::MiniProfiler) && defined?(::Aws::DynamoDB::Client)
-  Rails.application.config.after_initialize do
-    # Avoid double-prepend on reload
-    module RackMiniProfilerDynamoDB
-      module Instrumentation
-        # @param params [Hash] Request parameters for DynamoDB get_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def get_item(params = {}, options = {})
-          profile_dynamodb('get_item', params) { super }
+```ruby
+# config/initializers/00_dynamodb_profiler.rb
+#
+# Shows Aws::DynamoDB::Client calls in rack-mini-profiler: one timeline step named
+# "DynamoDB: <label>" and one row in the SQL summary for each call made in the thread or
+# fiber that serves the page. The 00_ prefix makes Rails load this file before any
+# initializer that builds a client. Installs when aws-sdk-dynamodb is loaded and records
+# only while rack-mini-profiler is loaded and measuring, so it is safe when
+# rack-mini-profiler is in the development group only.
+
+if defined?(Aws::DynamoDB::Client) && !defined?(MiniProfilerDynamoDB)
+  module MiniProfilerDynamoDB
+    # A put carries the whole item, not its key. Its label shows the item attributes named
+    # here; set this to the key attribute names of your tables.
+    PUT_KEY_ATTRIBUTES = %w[id pk sk PK SK].freeze
+
+    # Batches and transactions list their keys up to this many items, then show a count.
+    MAX_LISTED_ITEMS = 10
+
+    # Logs to Rails.logger when there is one, else to stderr. Never raises: it runs while the
+    # app's own response or error is on its way out.
+    def self.log(message)
+      logger = defined?(Rails) && Rails.respond_to?(:logger) && Rails.logger
+      logger ? logger.warn(message) : warn(message)
+    rescue StandardError
+      nil
+    end
+
+    module Label
+      TYPE_KEYS = %w[s n b ss ns bs m l null bool].freeze
+      COMPARISONS = { 'EQ' => '=', 'NE' => '<>', 'LT' => '<', 'LE' => '<=', 'GT' => '>', 'GE' => '>=' }.freeze
+
+      module_function
+
+      # @return [String] e.g. 'query orders index:by_customer (customer_id = "c-1")'
+      def build(operation, params, redact: false)
+        index = get(params, :index_name)
+        parts = [operation, tables(operation, params).join(', ')]
+        parts << "index:#{index}" if index
+        parts << details(operation, params) unless redact
+        # A label that is not valid UTF-8 would make the saved profile unreadable.
+        parts.compact.reject(&:empty?).join(' ').force_encoding(Encoding::UTF_8).scrub
+      rescue => e
+        MiniProfilerDynamoDB.log("DynamoDB profiling label failed: #{e.class}: #{e.message}")
+        operation
+      end
+
+      # Reads the caller's params with fetch: [] would run a Hash default proc, which can
+      # add keys to the request.
+      def get(hash, key)
+        hash&.fetch(key, nil)
+      end
+
+      def tables(operation, params)
+        case operation
+        when 'batch_get_item', 'batch_write_item'
+          (get(params, :request_items) || {}).keys
+        when 'transact_get_items', 'transact_write_items'
+          (array(get(params, :transact_items)) || []).filter_map { |item| get(item.values.compact.first, :table_name) }.uniq
+        else
+          [get(params, :table_name)].compact
         end
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB put_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def put_item(params = {}, options = {})
-          profile_dynamodb('put_item', params) { super }
+      def details(operation, params)
+        case operation
+        when 'query', 'scan'
+          conditions(params)
+        when 'get_item', 'update_item', 'delete_item'
+          (key = key_text(get(params, :key), ', ')) && "(#{key})"
+        when 'put_item'
+          (key = put_key(get(params, :item), ', ')) && "(#{key})"
+        when 'batch_get_item'
+          list(get(params, :request_items).values.map { |request| get(request, :keys) }, 'keys') { |key| key_text(key) }
+        when 'batch_write_item'
+          list(get(params, :request_items).values, 'operations') { |request| write_request(request) }
+        when 'transact_get_items'
+          list([get(params, :transact_items)], 'keys') { |item| key_text(get(get(item, :get), :key)) }
+        when 'transact_write_items'
+          list([get(params, :transact_items)], 'operations') { |item| transact_write(item) }
+        when 'execute_statement'
+          (statement = get(params, :statement)) && "(#{value_text(statement)})"
         end
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB update_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def update_item(params = {}, options = {})
-          profile_dynamodb('update_item', params) { super }
+      def conditions(params)
+        names = (get(params, :expression_attribute_names) || {}).transform_keys(&:to_s)
+        values = (get(params, :expression_attribute_values) || {}).transform_keys(&:to_s)
+        key_expression = get(params, :key_condition_expression)
+        filter_expression = get(params, :filter_expression)
+        key = key_expression ? substitute(key_expression, names, values) : legacy_conditions(get(params, :key_conditions))
+        filter = filter_expression && substitute(filter_expression, names, values)
+        parts = [key, filter].compact
+        text = parts.empty? ? nil : "(#{parts.join('; ')})"
+        [text, ('[next page]' if get(params, :exclusive_start_key))].compact.join(' ')
+      end
+
+      # Replaces #name and :value placeholders in one pass, so :v1 never matches inside :v10.
+      def substitute(expression, names, values)
+        expression.to_s.gsub(/[#:][A-Za-z0-9_]+/) do |token|
+          if names.key?(token) then names[token].to_s
+          elsif values.key?(token) then value_text(values[token], quote: true)
+          else token
+          end
         end
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB delete_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def delete_item(params = {}, options = {})
-          profile_dynamodb('delete_item', params) { super }
+      # The older KeyConditions parameter, as an expression.
+      def legacy_conditions(conditions)
+        return unless conditions
+
+        conditions.map do |name, condition|
+          op = get(condition, :comparison_operator).to_s.upcase
+          values = array(get(condition, :attribute_value_list)) or next "#{name} [...]"
+          vals = values.map { |value| value_text(value, quote: true) }
+          case op
+          when 'BEGINS_WITH' then "begins_with(#{name}, #{vals[0]})"
+          when 'BETWEEN' then "#{name} BETWEEN #{vals[0]} AND #{vals[1]}"
+          else "#{name} #{COMPARISONS.fetch(op, op)} #{vals.join(', ')}"
+          end
+        end.join(' AND ')
+      end
+
+      def write_request(request)
+        if (put = get(request, :put_request))
+          with_verb('put', put_key(get(put, :item)))
+        elsif (delete = get(request, :delete_request))
+          with_verb('delete', key_text(get(delete, :key)))
         end
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB query.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def query(params = {}, options = {})
-          profile_dynamodb('query', params) { super }
-        end
+      def transact_write(item)
+        verb, request = item.find { |_verb, details| details }
+        key = verb.to_s == 'put' ? put_key(get(request, :item)) : key_text(get(request, :key))
+        with_verb(verb.to_s, key)
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB scan.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def scan(params = {}, options = {})
-          profile_dynamodb('scan', params) { super }
-        end
+      def with_verb(verb, key)
+        key ? "#{verb}:#{key}" : verb
+      end
 
-        # @param params [Hash] Request parameters for DynamoDB batch_get_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def batch_get_item(params = {}, options = {})
-          profile_dynamodb('batch_get_item', params) { super }
-        end
+      # Takes the call's lists of items; any list that is not an Array shows as [...].
+      def list(lists, noun, &label)
+        lists = lists.map { |items| array(items) }
+        return '[...]' if lists.include?(nil)
 
-        # @param params [Hash] Request parameters for DynamoDB batch_write_item.
-        # @param options [Hash] Additional AWS SDK options for the call.
-        # @return [Seahorse::Client::Response] DynamoDB response object.
-        def batch_write_item(params = {}, options = {})
-          profile_dynamodb('batch_write_item', params) { super }
+        count = lists.sum(&:size)
+        return "[#{count} #{noun}]" if count > MAX_LISTED_ITEMS
+
+        items = lists.flatten(1).filter_map(&label)
+        "[#{items.join(', ')}]" unless items.empty?
+      end
+
+      # The SDK also accepts any Enumerable as a list and reads it itself. One that can be
+      # read only once must reach the SDK unread, so only Arrays (and nil) are read here.
+      def array(list)
+        list.to_a if list.nil? || list.is_a?(Array)
+      end
+
+      def key_text(key, separator = ',')
+        return if key.nil? || key.empty?
+
+        key.map { |name, value| "#{name}=#{value_text(value)}" }.join(separator)
+      end
+
+      def put_key(item, separator = ',')
+        key_text((item || {}).select { |name, _value| PUT_KEY_ATTRIBUTES.include?(name.to_s) }, separator)
+      end
+
+      # Accepts plain values and typed ones ({ "S" => "abc" }); shows numbers read back from
+      # DynamoDB (BigDecimal) without an exponent, binary values as their size and binary sets
+      # as their count; cuts long values.
+      def value_text(value, quote: false)
+        type = value.keys.first.to_s.downcase if value.is_a?(Hash) && value.size == 1
+        raw = TYPE_KEYS.include?(type) ? value.values.first : value
+        text = if type == 'b' || raw.respond_to?(:read) then binary_text(raw)
+               elsif type == 'bs' || (raw.is_a?(Set) && raw.first.respond_to?(:read)) then binary_set_text(raw)
+               elsif raw.is_a?(BigDecimal) then raw.to_s('F').delete_suffix('.0')
+               else raw.to_s
+               end
+        text = "#{text[0, 57]}..." if text.length > 60
+        quote && raw.is_a?(String) && type != 'b' ? %("#{text}") : text
+      end
+
+      # A binary set by its member count; never reads its IOs or enumerates other lists.
+      def binary_set_text(raw)
+        raw.is_a?(Array) || raw.is_a?(Set) ? "<binary set #{raw.size}>" : '<binary set>'
+      end
+
+      # A String or IO by its size; never reads the IO or moves its position.
+      def binary_text(raw)
+        size = raw.respond_to?(:bytesize) ? raw.bytesize : (raw.size if raw.respond_to?(:size))
+        size ? "<binary #{size} bytes>" : '<binary>'
+      end
+    end
+
+    class Plugin < Seahorse::Client::Plugin
+      # Step :initialize, priority 95 runs outside the SDK's retry handler, so a retried call
+      # is still one row. Query continuation pages call build_request directly and pass
+      # through here too, so every page gets its own row.
+      class Handler < Seahorse::Client::Handler
+        def call(context)
+          return @handler.call(context) unless measuring?
+
+          label = Label.build(context.operation_name.to_s, context.params,
+                              redact: Rack::MiniProfiler.redact_sql_queries?)
+          Rack::MiniProfiler.step("DynamoDB: #{label}") { timed_call(context, label) }
         end
 
         private
 
-        # Profiles a DynamoDB operation so it shows up in Rack::MiniProfiler's SQL panel.
-        #
-        # - Gates off active MiniProfiler request (no overhead when disabled).
-        # - Measures elapsed time using a monotonic clock.
-        # - Records the "SQL" via Rack::MiniProfiler.record_sql (this is what populates SQL Summary).
-        # - Also wraps in a `step` so entries appear in the timeline.
-        #
-        # @param operation [String] DynamoDB operation name (e.g., 'query', 'get_item').
-        # @param params [Hash] The exact params hash sent to AWS SDK (symbols or strings).
-        # @yieldreturn [Seahorse::Client::Response] The AWS SDK response.
-        # @return [Seahorse::Client::Response] The AWS SDK response (unchanged).
-        def profile_dynamodb(operation, params = {}, &blk)
-          return yield unless mp_should_measure?
+        def measuring?
+          return false unless defined?(::Rack::MiniProfiler.current)
 
-          base_label = build_ddb_label(operation, params)
+          current = Rack::MiniProfiler.current
+          !!(current && current.measure && current.current_timer)
+        end
 
-          # Wrap in a step for the timeline view AND record SQL timing
-          ::Rack::MiniProfiler.step("SQL: #{base_label}") do
-            start_mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-            response = blk.call
-            elapsed_ms = mp_elapsed_ms(start_mono)
+        def timed_call(context, label)
+          started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          response = @handler.call(context)
+        rescue => error
+          raise
+        ensure
+          elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000.0).round(1)
+          record(context, label, response, error, elapsed_ms)
+        end
 
-            # Append response size to the recorded SQL line
-            size = ddb_response_size_bytes(response)
-            sql_text = "#{base_label} [#{size} bytes]"
-
-            # Record as SQL timing (shows in SQL Summary)
-            begin
-              ::Rack::MiniProfiler.record_sql(sql_text, elapsed_ms, nil)
-            rescue => e
-              Rails.logger.debug { "DynamoDB profiling record_sql failed: #{e.class}: #{e.message}" }
-            end
-
-            response
-          end
+        def record(context, label, response, error, elapsed_ms)
+          error ||= response && response.error
+          metric = [error ? "error:#{error.class}" : response_metric(response),
+                    ("retries:#{context.retries}" if context.retries.positive?)].compact.join(', ')
+          Rack::MiniProfiler.record_sql(metric.empty? ? label : "#{label} [#{metric}]", elapsed_ms, nil)
         rescue => e
-          # Preserve original exceptions from the AWS SDK.
-          raise e
+          MiniProfilerDynamoDB.log("DynamoDB profiling could not record a row: #{e.class}: #{e.message}")
         end
 
-        # True if MiniProfiler is currently measuring this request.
-        #
-        # @return [Boolean]
-        def mp_should_measure?
-          c = ::Rack::MiniProfiler.current
-          !!(c && c.measure && c.current_timer)
+        # Response size in bytes when known, else the number of returned items.
+        def response_metric(response)
+          http = response && response.context.http_response
+          bytes = http ? http.headers['content-length'].to_i : 0
+          bytes = http.body.size.to_i if bytes.zero? && http && http.body.respond_to?(:size)
+          return "#{bytes} bytes" if bytes.positive?
+
+          items = item_count(response && response.data)
+          "#{items} items" if items.positive?
         end
 
-        # Converts a monotonic start time to elapsed milliseconds.
-        #
-        # @param start_mono [Float] Monotonic clock reading captured before the operation.
-        # @return [Float] Elapsed time in milliseconds with 0.1ms precision.
-        def mp_elapsed_ms(start_mono)
-          ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_mono) * 1000.0).round(1)
-        end
+        def item_count(data)
+          return 0 unless data
+          return 1 if data.respond_to?(:item) && data.item
+          return data.items.size if data.respond_to?(:items) && data.items
+          return data.responses.values.sum(&:size) if data.respond_to?(:responses) && data.responses.respond_to?(:values)
 
-        # Builds a concise, informative label for the operation.
-        # Includes operation, table name (if provided), key info for item ops,
-        # and Query/Scan expressions with placeholder substitution.
-        #
-        # @param operation [String]
-        # @param params [Hash]
-        # @return [String]
-        def build_ddb_label(operation, params)
-          # Support symbol and string keys (SDK accepts both).
-          label = "#{operation}"
-
-          case operation
-          when 'query', 'scan'
-            names = params[:expression_attribute_names] || params['ExpressionAttributeNames']
-            values = params[:expression_attribute_values] || params['ExpressionAttributeValues']
-            key_cond = params[:key_condition_expression] || params['KeyConditionExpression']
-            filter = params[:filter_expression] || params['FilterExpression']
-
-            parts = []
-            parts << "#{substitute_expressions(key_cond, names, values)}" if key_cond
-            parts << "#{substitute_expressions(filter, names, values)}" if filter
-            label += " (#{parts.join('; ')})" if parts.any?
-
-            idx = params[:index_name] || params['IndexName']
-            label += " [idx: #{idx}]" if idx
-          when 'get_item', 'update_item', 'delete_item'
-            key = params[:key] || params['Key']
-            if key && key.respond_to?(:map)
-              key_info = key.map do |k, v|
-                raw = extract_attr_value(v)
-                "#{k}=#{truncate_value(raw)}"
-              end.join(', ')
-              label += " (#{key_info})" unless key_info.empty?
-            end
-          when 'batch_get_item'
-            reqs = params[:request_items] || params['RequestItems']
-            if reqs && reqs.respond_to?(:values)
-              all_keys = []
-              reqs.each do |_table, config|
-                keys = Array((config[:keys] || config['Keys']))
-                keys.each do |key|
-                  # Extract the hash key value (usually the first key)
-                  key_str = key.map { |k, v| "#{k}=#{truncate_value(extract_attr_value(v))}" }.join(',')
-                  all_keys << key_str
-                end
-              end
-
-              total = all_keys.size
-              if total <= 10 && total.positive?
-                # Show actual keys if 10 or fewer
-                label += " [#{all_keys.join(', ')}]"
-              elsif total.positive?
-                # Show count if more than 10
-                label += " [#{total} keys]"
-              end
-            end
-          when 'batch_write_item'
-            reqs = params[:request_items] || params['RequestItems']
-            if reqs && reqs.respond_to?(:values)
-              all_ops = []
-              reqs.each do |_table, operations|
-                Array(operations).each do |op|
-                  if op[:put_request] || op['PutRequest']
-                    item = (op[:put_request] || op['PutRequest'])[:item] || (op[:put_request] || op['PutRequest'])['Item']
-                    if item && (key = item[:hash_key] || item['hash_key'])
-                      all_ops << "put:#{truncate_value(extract_attr_value(key))}"
-                    else
-                      all_ops << 'put'
-                    end
-                  elsif op[:delete_request] || op['DeleteRequest']
-                    key = (op[:delete_request] || op['DeleteRequest'])[:key] || (op[:delete_request] || op['DeleteRequest'])['Key']
-                    if key && (hash_key = key[:hash_key] || key['hash_key'])
-                      all_ops << "del:#{truncate_value(extract_attr_value(hash_key))}"
-                    else
-                      all_ops << 'del'
-                    end
-                  end
-                end
-              end
-
-              total = all_ops.size
-              if total <= 10 && total.positive?
-                # Show actual operations if 10 or fewer
-                label += " [#{all_ops.join(', ')}]"
-              elsif total.positive?
-                # Show count if more than 10
-                label += " [#{total} operations]"
-              end
-            end
-          end
-
-          label
-        rescue => e
-          Rails.logger.debug { "DynamoDB profiling label build failed: #{e.class}: #{e.message}" }
-          "DynamoDB.#{operation}"
-        end
-
-        # Replaces ExpressionAttributeNames and ExpressionAttributeValues in an expression
-        # so the profiler shows meaningful text.
-        #
-        # @param expr [String, nil]
-        # @param names [Hash, nil]
-        # @param values [Hash, nil]
-        # @return [String]
-        def substitute_expressions(expr, names, values)
-          return '' unless expr
-          s = expr.to_s.dup
-
-          if names.respond_to?(:each)
-            names.each { |placeholder, real| s.gsub!(placeholder.to_s, real.to_s) }
-          end
-
-          if values.respond_to?(:each)
-            values.each do |placeholder, typed|
-              raw = extract_attr_value(typed)
-              s.gsub!(placeholder.to_s, raw.inspect)
-            end
-          end
-
-          s
-        rescue => e
-          Rails.logger.debug { "DynamoDB profiling expression substitution failed: #{e.class}: #{e.message}" }
-          expr.to_s
-        end
-
-        # Extracts the raw value from a DynamoDB typed attribute (e.g., {"S"=>"abc"}) or returns the input.
-        #
-        # @param val [Object]
-        # @return [Object]
-        def extract_attr_value(val)
-          if val.is_a?(Hash) && val.size == 1
-            val.values.first
-          else
-            val
-          end
-        end
-
-        # Computes approximate response size in bytes by JSON-encoding response.to_h.
-        #
-        # @param response [Object]
-        # @return [Integer]
-        def ddb_response_size_bytes(response)
-          h = response.respond_to?(:to_h) ? response.to_h : {}
-          JSON.generate(h).bytesize
-        rescue => e
-          Rails.logger.debug { "DynamoDB profiling size calc failed: #{e.class}: #{e.message}" }
           0
         end
-
-        # Allocation-light truncation that avoids ActiveSupport.
-        #
-        # @param val [Object]
-        # @param max [Integer]
-        # @return [String]
-        def truncate_value(val, max = 60)
-          s = val.to_s
-          return s if s.length <= max
-          s[0, max - 3] + '...'
-        end
       end
-    end
 
-    unless ::Aws::DynamoDB::Client.ancestors.include?(RackMiniProfilerDynamoDB::Instrumentation)
-      ::Aws::DynamoDB::Client.prepend(RackMiniProfilerDynamoDB::Instrumentation)
+      handler(Handler, step: :initialize, priority: 95)
     end
-
-    Rails.logger.info 'Rack::MiniProfiler DynamoDB profiling enabled'
   end
+
+  Aws::DynamoDB::Client.add_plugin(MiniProfilerDynamoDB::Plugin)
 end
 ```
+
+## Notes
+
+- Labels contain key values and query values. Show the profiler only to people who may see that data. While a snapshot is recorded with `snapshots_redact_sql_queries` on (the default), labels keep only operation, table and index.
+- Each SDK call is one step and one row. A paginated query gets one row per page, and every page after the first is marked `[next page]`. A retried call stays one row, with `retries:N`. A failed call records `error:<class>` and keeps the SDK's error behavior: the error is raised by default, and with `raise_response_errors: false` the response carries it and the row still shows `error:<class>`. A call the SDK rejects before sending it, such as one with invalid params, also gets an error row, and its `ArgumentError` is raised even with `raise_response_errors: false`. On rack-mini-profiler versions that count database round trips, each row counts as one, so that count is SDK calls, not HTTP exchanges.
+- Batches and transactions list up to ten keys, then only a count (`MAX_LISTED_ITEMS`). A list passed as an Enumerable other than an Array shows as `[...]`, so the SDK reads it untouched; a transaction then also shows no table names. Gets, updates, deletes and condition checks show their `Key`; a put shows the item attributes named in `PUT_KEY_ATTRIBUTES`, or just `put` when it has none of them. Set that list to your tables' key attribute names. PartiQL `execute_statement` shows its statement; `batch_execute_statement` and `execute_transaction` show only the operation name. Other operations show the operation and its `table_name` when the call has one.
+- Outside a profiled request, or without rack-mini-profiler loaded, the handler returns at once, so the plugin can stay installed in every environment.
+- Only calls made in the thread or fiber that serves the page are shown; calls from background threads, thread pools or child fibers get no step or row.
+- When the gem's built-in Net::HTTP patch is active, each `Net::HTTP#request` call the SDK makes adds a nested `Net::HTTP POST /` step under the `DynamoDB:` step, so a `DynamoDB:` step can contain zero, one or several of them; the SQL summary is not affected. The [Net::HTTP integration](https://github.com/MiniProfiler/rack-mini-profiler/wiki/Rails-Integration-for-more-insightful-Net:HTTP-Request-Profiling) replaces that patch and skips requests made inside a `DynamoDB:` step, so nothing is shown twice. The [OpenSearch integration](https://github.com/MiniProfiler/rack-mini-profiler/wiki/Rails-Integration-for-OpenSearch-Profiling) works the same way with `OpenSearch:` steps.
