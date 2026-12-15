@@ -1,502 +1,301 @@
-Inspired by the riak integration, I wanted to have better overviews for my non-Activerecord app which uses opensearch about what queries are actually being issued:
+This initializer shows each OpenSearch request made while rack-mini-profiler profiles a page, in the thread or fiber that serves the page, as an `OpenSearch: <label>` step and as one row in the SQL summary. Without it, OpenSearch requests appear at most as `Net::HTTP POST /products/_search` steps, with no query, hit count or row in the SQL summary.
 
+## Requirements
+
+Tested with:
+
+- rack-mini-profiler 5.0.2. Since 5.0.2 the gem HTML-escapes step names itself, so this code does not escape them. On older versions step names render as raw HTML.
+- opensearch-ruby 3.4.0. The code patches `OpenSearch::Transport::Client#perform_request`, which `OpenSearch::Client` and `OpenSearch::Aws::Sigv4Client` (opensearch-aws-sigv4 1.3.0) both call.
+- Ruby 4.0.
+- Rails: the code uses only `Rails.application.config.after_initialize`, to apply the patch once every initializer has run. Without Rails it applies the patch as soon as the file is loaded, so load it after rack-mini-profiler.
+
+## What you see
+
+One row per transport call in the SQL summary, and the same label without the response part as a step in the timeline, for example `OpenSearch: index [products] id:42`. The timeline shortens step names to 45 characters and shows the full name on hover. A hit count that starts with `>=` is a lower bound: the cluster stopped counting there (`track_total_hits`). The size in brackets is the response's `Content-Length`. Without that header it is the size of the body when the client kept it as text, as for `_cat` responses, and it is left out otherwise. Only positive sizes are shown. Example rows, with sizes from small test responses:
+
+```text
+search [products] (query:{bool:[must,filter]}, aggs:{terms:category}, size:0) (took:3ms, 42 hits, [84 bytes])
+msearch [2 queries] (took:4ms, [55 bytes])
+bulk [2 index, 1 update, 1 delete] (took:7ms, [36 bytes])
+index [products] id:42 ([51 bytes])
+search [missing] (query:{match_all}) error:OpenSearch::Transport::Transport::Errors::NotFound
 ```
+
+## Setup
+
+Add `config/initializers/opensearch_profiler.rb`:
+
+```ruby
 # config/initializers/opensearch_profiler.rb
-
-# Instrument OpenSearch::Client calls so they appear in Rack::MiniProfiler's SQL Summary.
-# Works with both standard OpenSearch::Client and OpenSearch::Aws::Sigv4Client.
-
-begin
-  require 'rack-mini-profiler'
-rescue LoadError
-  # Rack::MiniProfiler not present; no-op.
-end
-
-begin
-  require 'opensearch'
-rescue LoadError
-  # OpenSearch not present; no-op.
-end
+#
+# Shows each OpenSearch request made while rack-mini-profiler (>= 5.0.2)
+# profiles a page as an "OpenSearch: <label>" step and as one row in the SQL summary.
 
 require 'json'
 
-if defined?(::Rack::MiniProfiler) && defined?(::OpenSearch)
-  Rails.application.config.after_initialize do
-    # Avoid double-prepend on reload
-    module RackMiniProfilerOpenSearch
-      module Instrumentation
-        # Intercept perform_request to profile OpenSearch operations
-        #
-        # @param method [String] HTTP method (GET, POST, PUT, DELETE)
-        # @param path [String] Request path (e.g., "/_search", "/index/_doc/123")
-        # @param params [Hash] Query parameters
-        # @param body [Hash, String, nil] Request body
-        # @param headers [Hash, nil] Request headers
-        # @return [OpenSearch::Transport::Transport::Response]
-        def perform_request(method, path, params = {}, body = nil, headers = nil)
-          return super unless mp_should_measure?
+module MiniProfilerOpenSearch
+  # Prepended to OpenSearch::Transport::Client only. OpenSearch::Client forwards
+  # perform_request to it, so patching both would count every request twice.
+  module TransportClientPatch
+    def perform_request(method, path, params = {}, body = nil, headers = nil)
+      return super unless MiniProfilerOpenSearch.measuring?
 
-          # Parse operation type and details from path and body
-          operation_label = build_opensearch_label(method, path, params, body)
-
-          # Wrap in a step for the timeline view AND record SQL timing
-          ::Rack::MiniProfiler.step("OpenSearch: #{operation_label}") do
-            start_mono = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-
-            # Execute the actual OpenSearch request
-            response = super
-
-            elapsed_ms = mp_elapsed_ms(start_mono)
-
-            # Extract response metrics
-            response_info = extract_response_info(response, path)
-
-            # Build the final label with response metrics
-            sql_text = "#{operation_label} #{response_info}".strip
-
-            # Record as SQL timing (shows in SQL Summary)
-            begin
-              ::Rack::MiniProfiler.record_sql(sql_text, elapsed_ms, nil)
-            rescue => e
-              Rails.logger.debug { "OpenSearch profiling record_sql failed: #{e.class}: #{e.message}" }
-            end
-
-            response
-          end
-        rescue => e
-          # Preserve original exceptions from OpenSearch
-          raise e
+      operation, label = MiniProfilerOpenSearch.label(method, path, params, body, redact: ::Rack::MiniProfiler.redact_sql_queries?)
+      ::Rack::MiniProfiler.step("OpenSearch: #{label}") do
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        begin
+          response = super
+        rescue StandardError => e
+          MiniProfilerOpenSearch.record(label, operation, started, error: e)
+          raise
         end
-
-        private
-
-        # True if MiniProfiler is currently measuring this request.
-        #
-        # @return [Boolean]
-        def mp_should_measure?
-          c = ::Rack::MiniProfiler.current
-          !!(c && c.measure && c.current_timer)
-        end
-
-        # Converts a monotonic start time to elapsed milliseconds.
-        #
-        # @param start_mono [Float] Monotonic clock reading captured before the operation.
-        # @return [Float] Elapsed time in milliseconds with 0.1ms precision.
-        def mp_elapsed_ms(start_mono)
-          ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - start_mono) * 1000.0).round(1)
-        end
-
-        # Builds a concise, informative label for the OpenSearch operation.
-        #
-        # @param method [String] HTTP method
-        # @param path [String] Request path
-        # @param params [Hash] Query parameters
-        # @param body [Hash, String, nil] Request body
-        # @return [String]
-        def build_opensearch_label(method, path, params, body)
-          # Extract index name from path
-          index_name = extract_index_name(path)
-
-          # Determine operation type
-          operation = detect_operation(method, path)
-
-          # Build base label
-          label = operation.to_s
-          label += " [#{index_name}]" if index_name && index_name != '_all'
-
-          # Add operation-specific details
-          case operation
-          when :search
-            label += extract_search_details(body, params)
-          when :multi_search, :msearch
-            label += extract_multi_search_details(body)
-          when :bulk
-            label += extract_bulk_details(body)
-          when :index, :create, :update
-            doc_id = extract_doc_id(path)
-            label += " id:#{truncate_value(doc_id, 20)}" if doc_id
-          when :delete_by_query
-            label += extract_delete_by_query_details(body)
-          end
-
-          label
-        rescue => e
-          Rails.logger.debug { "OpenSearch profiling label build failed: #{e.class}: #{e.message}" }
-          "#{method} #{path}"
-        end
-
-        # Extract index name from the request path
-        #
-        # @param path [String]
-        # @return [String, nil]
-        def extract_index_name(path)
-          # Common patterns:
-          # /index_name/_search
-          # /index_name/_doc/id
-          # /index_name/_bulk
-          # /_search (all indices)
-          return nil if path.start_with?('/_')
-
-          parts = path.split('/')
-          parts[1] if parts[1] && !parts[1].start_with?('_')
-        end
-
-        # Detect the operation type from method and path
-        #
-        # @param method [String]
-        # @param path [String]
-        # @return [Symbol]
-        def detect_operation(method, path)
-          case path
-          when /_search$/
-            :search
-          when /_msearch$/
-            :multi_search
-          when /_bulk$/
-            :bulk
-          when /_delete_by_query$/
-            :delete_by_query
-          when /_update$/
-            :update
-          when /_create$/
-            :create
-          when /_refresh$/
-            :refresh
-          when /_count$/
-            :count
-          else
-            case method.upcase
-            when 'PUT', 'POST'
-              path.include?('/_doc/') || path.include?('/_create/') ? :index : :unknown
-            when 'DELETE'
-              :delete
-            when 'GET'
-              path.include?('/_doc/') ? :get : :unknown
-            else
-              :unknown
-            end
-          end
-        end
-
-        # Extract document ID from path
-        #
-        # @param path [String]
-        # @return [String, nil]
-        def extract_doc_id(path)
-          # Pattern: /index/_doc/ID or /index/_create/ID
-          if match = path.match(%r{/_(?:doc|create)/([^/?]+)})
-            match[1]
-          end
-        end
-
-        # Extract search query details
-        #
-        # @param body [Hash, String, nil]
-        # @param params [Hash]
-        # @return [String]
-        def extract_search_details(body, params)
-          return '' unless body
-
-          body_hash = parse_body(body)
-          return '' unless body_hash.is_a?(Hash)
-
-          details = []
-
-          # Extract query details
-          if query = body_hash['query'] || body_hash[:query]
-            query_desc = describe_query(query)
-            details << "query:#{query_desc}" if query_desc
-          end
-
-          # Extract aggregations
-          if aggs = body_hash['aggs'] || body_hash[:aggs] || body_hash['aggregations'] || body_hash[:aggregations]
-            agg_desc = describe_aggregations(aggs)
-            details << "aggs:#{agg_desc}" if agg_desc
-          end
-
-          # Extract size and from
-          size = body_hash['size'] || body_hash[:size]
-          from = body_hash['from'] || body_hash[:from]
-          details << "size:#{size}" if size
-          details << "from:#{from}" if from && from > 0
-
-          details.empty? ? '' : " (#{details.join(', ')})"
-        end
-
-        # Describe a query structure concisely
-        #
-        # @param query [Hash]
-        # @return [String, nil]
-        def describe_query(query)
-          return nil unless query.is_a?(Hash)
-
-          # Handle common query types
-          if query['match'] || query[:match]
-            field_value = (query['match'] || query[:match]).to_a.first
-            return "{match:{#{field_value[0]}:#{truncate_value(field_value[1].to_s, 20)}}}" if field_value
-          end
-
-          if query['term'] || query[:term]
-            field_value = (query['term'] || query[:term]).to_a.first
-            return "{term:{#{field_value[0]}:#{truncate_value(field_value[1].to_s, 20)}}}" if field_value
-          end
-
-          if query['bool'] || query[:bool]
-            bool_query = query['bool'] || query[:bool]
-            clauses = []
-            clauses << 'must' if bool_query['must'] || bool_query[:must]
-            clauses << 'should' if bool_query['should'] || bool_query[:should]
-            clauses << 'filter' if bool_query['filter'] || bool_query[:filter]
-            clauses << 'must_not' if bool_query['must_not'] || bool_query[:must_not]
-            return "{bool:[#{clauses.join(',')}]}" unless clauses.empty?
-          end
-
-          if query['query_string'] || query[:query_string]
-            qs = query['query_string'] || query[:query_string]
-            q = qs['query'] || qs[:query]
-            return "{query_string:#{truncate_value(q.to_s, 30)}}" if q
-          end
-
-          if query['range'] || query[:range]
-            field = (query['range'] || query[:range]).keys.first
-            return "{range:#{field}}" if field
-          end
-
-          # For other query types, just show the type
-          query_type = query.keys.first
-          "{#{query_type}}"
-        rescue
-          nil
-        end
-
-        # Describe aggregations concisely
-        #
-        # @param aggs [Hash]
-        # @return [String, nil]
-        def describe_aggregations(aggs)
-          return nil unless aggs.is_a?(Hash)
-
-          agg_types = []
-          aggs.each do |_name, agg_def|
-            next unless agg_def.is_a?(Hash)
-
-            # Find the aggregation type (first key that's not 'aggs' or 'aggregations')
-            agg_type = agg_def.keys.find { |k| !['aggs', 'aggregations', :aggs, :aggregations].include?(k) }
-
-            if agg_type
-              if agg_type.to_s == 'terms' && (field = agg_def[agg_type]['field'] || agg_def[agg_type][:field])
-                agg_types << "terms:#{field}"
-              else
-                agg_types << agg_type.to_s
-              end
-            end
-          end
-
-          agg_types.empty? ? nil : "{#{agg_types.join(',')}}"
-        rescue
-          nil
-        end
-
-        # Extract multi-search details
-        #
-        # @param body [String, Array, nil]
-        # @return [String]
-        def extract_multi_search_details(body)
-          return '' unless body
-
-          # Multi-search body is newline-delimited JSON
-          if body.is_a?(String)
-            lines = body.split("\n").reject(&:empty?)
-            # Every pair of lines is a search (header + body)
-            query_count = lines.size / 2
-            return " [#{query_count} queries]"
-          elsif body.is_a?(Array)
-            # Sometimes it might be an array of requests
-            return " [#{body.size} queries]"
-          end
-
-          ''
-        end
-
-        # Extract bulk operation details
-        #
-        # @param body [String, Array, nil]
-        # @return [String]
-        def extract_bulk_details(body)
-          return '' unless body
-
-          operations = { index: 0, create: 0, update: 0, delete: 0 }
-
-          if body.is_a?(String)
-            # Bulk body is newline-delimited JSON
-            body.split("\n").each do |line|
-              next if line.empty?
-
-              begin
-                doc = JSON.parse(line)
-                operations[:index] += 1 if doc['index'] || doc[:index]
-                operations[:create] += 1 if doc['create'] || doc[:create]
-                operations[:update] += 1 if doc['update'] || doc[:update]
-                operations[:delete] += 1 if doc['delete'] || doc[:delete]
-              rescue
-                # Skip malformed lines
-              end
-            end
-          elsif body.is_a?(Array)
-            body.each do |item|
-              next unless item.is_a?(Hash)
-              operations[:index] += 1 if item['index'] || item[:index]
-              operations[:create] += 1 if item['create'] || item[:create]
-              operations[:update] += 1 if item['update'] || item[:update]
-              operations[:delete] += 1 if item['delete'] || item[:delete]
-            end
-          end
-
-          ops = []
-          operations.each { |type, count| ops << "#{count} #{type}" if count > 0 }
-          ops.empty? ? '' : " [#{ops.join(', ')}]"
-        end
-
-        # Extract delete_by_query details
-        #
-        # @param body [Hash, String, nil]
-        # @return [String]
-        def extract_delete_by_query_details(body)
-          return '' unless body
-
-          body_hash = parse_body(body)
-          return '' unless body_hash.is_a?(Hash)
-
-          if query = body_hash['query'] || body_hash[:query]
-            query_desc = describe_query(query)
-            return " query:#{query_desc}" if query_desc
-          end
-
-          ''
-        end
-
-        # Extract response information
-        #
-        # @param response [OpenSearch::Transport::Transport::Response]
-        # @param path [String]
-        # @return [String]
-        def extract_response_info(response, path)
-          return '' unless response && response.body
-
-          body = parse_body(response.body)
-          return '' unless body.is_a?(Hash)
-
-          info = []
-
-          # Extract took time (search operations)
-          if took = body['took'] || body[:took]
-            info << "took:#{took}ms"
-          end
-
-          # Extract hit count (search operations)
-          if hits = body['hits'] || body[:hits]
-            total = hits['total'] || hits[:total]
-            if total.is_a?(Hash)
-              total = total['value'] || total[:value]
-            end
-            info << "#{total} hits" if total
-          end
-
-          # Extract created/updated/deleted counts (bulk/delete_by_query)
-          if body['created'] || body[:created]
-            info << "created:#{body['created'] || body[:created]}"
-          end
-          if body['updated'] || body[:updated]
-            info << "updated:#{body['updated'] || body[:updated]}"
-          end
-          if body['deleted'] || body[:deleted]
-            info << "deleted:#{body['deleted'] || body[:deleted]}"
-          end
-
-          # Add response size
-          size = response_size_bytes(response)
-          if size > 0
-            size_str = if size < 1024
-                "#{size} bytes"
-            elsif size < 1024 * 1024
-                "#{(size / 1024.0).round(1)}KB"
-            else
-                "#{(size / (1024.0 * 1024.0)).round(1)}MB"
-            end
-            info << "[#{size_str}]"
-          end
-
-          info.empty? ? '' : "(#{info.join(', ')})"
-        rescue => e
-          Rails.logger.debug { "OpenSearch profiling response info failed: #{e.class}: #{e.message}" }
-          ''
-        end
-
-        # Parse body which could be JSON string or Hash
-        #
-        # @param body [String, Hash, nil]
-        # @return [Hash, nil]
-        def parse_body(body)
-          case body
-          when Hash
-            body
-          when String
-            JSON.parse(body)
-          else
-            nil
-          end
-        rescue
-          nil
-        end
-
-        # Calculate response size in bytes
-        #
-        # @param response [Object]
-        # @return [Integer]
-        def response_size_bytes(response)
-          if response.respond_to?(:body)
-            body = response.body
-            case body
-            when String
-              body.bytesize
-            when Hash
-              JSON.generate(body).bytesize
-            else
-              0
-            end
-          else
-            0
-          end
-        rescue
-          0
-        end
-
-        # Truncate long values for display
-        #
-        # @param val [Object]
-        # @param max [Integer]
-        # @return [String]
-        def truncate_value(val, max = 40)
-          s = val.to_s
-          return s if s.length <= max
-          s[0, max - 3] + '...'
-        end
+        MiniProfilerOpenSearch.record(label, operation, started, response: response)
+        response
       end
     end
+  end
 
-    # Prepend to both OpenSearch::Client and OpenSearch::Transport::Client
-    # to ensure we catch all requests regardless of which client type is used
-    unless ::OpenSearch::Client.ancestors.include?(RackMiniProfilerOpenSearch::Instrumentation)
-      ::OpenSearch::Client.prepend(RackMiniProfilerOpenSearch::Instrumentation)
+  ENDPOINTS = {
+    '_search' => 'search', '_msearch' => 'msearch', '_bulk' => 'bulk', '_count' => 'count',
+    '_refresh' => 'refresh', '_delete_by_query' => 'delete_by_query', '_update_by_query' => 'update_by_query',
+  }.freeze
+  DOCUMENT_ACTIONS = { '_create' => 'create', '_update' => 'update' }.freeze
+  DOC_METHODS = { 'GET' => 'get', 'HEAD' => 'exists', 'DELETE' => 'delete', 'PUT' => 'index', 'POST' => 'index' }.freeze
+  BULK_ACTIONS = %w[index create update delete].freeze
+  # The response fields shown per operation. Other responses, such as get_source, which
+  # returns the document itself, show only their size.
+  RESPONSE_FIELDS = {
+    'search' => %w[took hits], 'msearch' => %w[took], 'bulk' => %w[took],
+    'update_by_query' => %w[took created updated deleted], 'delete_by_query' => %w[took created updated deleted],
+  }.freeze
+
+  module_function
+
+  # Requires opensearch itself, so the patch also applies when the Gemfile says
+  # require: false. Prepending the same module twice is a no-op in Ruby.
+  def install
+    return unless defined?(::Rack::MiniProfiler.current) # mini_profiler/version alone defines the class only
+
+    begin
+      require 'opensearch'
+    rescue LoadError
+      return
     end
+    ::OpenSearch::Transport::Client.prepend(TransportClientPatch)
+  end
 
-    if defined?(::OpenSearch::Transport::Client) &&
-       !::OpenSearch::Transport::Client.ancestors.include?(RackMiniProfilerOpenSearch::Instrumentation)
-      ::OpenSearch::Transport::Client.prepend(RackMiniProfilerOpenSearch::Instrumentation)
+  def measuring?
+    current = ::Rack::MiniProfiler.current
+    !!(current && current.measure && current.current_timer)
+  end
+
+  # One SQL-summary row per transport call. A profiler-side failure never reaches the app.
+  def record(label, operation, started, response: nil, error: nil)
+    elapsed_ms = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000.0).round(1)
+    detail = error ? "error:#{error.class}" : response_info(response, operation)
+    ::Rack::MiniProfiler.record_sql("#{label} #{detail}".strip, elapsed_ms, nil)
+  rescue StandardError
+    nil
+  end
+
+  # Returns the operation (nil if not recognized) and the label: "search [products]
+  # (query:{term:{status:active}}, size:20)", "index [products] id:42", or "METHOD /path"
+  # for a request it does not recognize. With redact, only the operation and index
+  # ("search [products]"), or the method and first path segment.
+  def label(method, raw_path, params, body, redact: false)
+    method = method.to_s.upcase
+    path = String.new(raw_path.to_s, encoding: Encoding::UTF_8).scrub.partition('?').first # a query string can hold values; it never goes into a label
+    path = "/#{path}" unless path.start_with?('/') # the client sends "products/_search"
+    params = {} unless params.is_a?(Hash)
+    segments = path.split('/').reject(&:empty?)
+    index = segments.first unless segments.empty? || segments.first.start_with?('_')
+    operation = ENDPOINTS[segments.last]
+    document_id = nil
+    if operation.nil? && index
+      operation = DOCUMENT_ACTIONS[segments[1]] || (DOC_METHODS[method] if segments[1] == '_doc')
+      operation = 'create' if operation == 'index' && get(params, :op_type).to_s == 'create' # client.create
+      document_id = segments[2]
     end
+    text = if operation.nil?
+             redact ? "#{method} /#{segments.first}" : "#{method} #{path}"
+           else
+             base = index ? "#{operation} [#{index}]" : operation
+             redact ? base : base + label_details(operation, params, body, document_id)
+           end
+    [operation, String.new(text, encoding: Encoding::UTF_8).scrub] # invalid UTF-8 in a body must not break the row
+  rescue StandardError
+    [nil, redact || path.nil? ? method : "#{method} #{path}".scrub]
+  end
 
-    Rails.logger.info 'Rack::MiniProfiler OpenSearch profiling enabled'
+  def label_details(operation, params, body, document_id)
+    case operation
+    when 'search', 'count' then search_details(operation, params, body)
+    when 'msearch' then body.is_a?(String) ? " [#{body.each_line.count { |line| !blank?(line) } / 2} queries]" : ''
+    when 'bulk' then bulk_details(body)
+    when 'delete_by_query', 'update_by_query'
+      query = describe_query(get(parse(body) || {}, :query))
+      query ? " query:#{query}" : ''
+    else
+      document_id ? " id:#{truncate(document_id, 40)}" : ''
+    end
+  end
+
+  # The URL parameters q, size and from override the body in _search, as the cluster
+  # applies them; _count reads q only when there is no body.
+  def search_details(operation, params, body)
+    body = nil if body.is_a?(String) && blank?(body) # the Sigv4 client sends "" for no body
+    params = {} if operation == 'count' && body
+    body = parse(body) || {}
+    details = []
+    if (text = get(params, :q))
+      details << "q:#{truncate(text, 30)}"
+    elsif (query = describe_query(get(body, :query)))
+      details << "query:#{query}"
+    end
+    aggs = describe_aggs(get(body, :aggs) || get(body, :aggregations))
+    details << "aggs:#{aggs}" if aggs
+    size = get(params, :size) || get(body, :size)
+    from = get(params, :from) || get(body, :from)
+    details << "size:#{size}" if size
+    details << "from:#{from}" if from.to_i.positive?
+    details.empty? ? '' : " (#{details.join(', ')})"
+  end
+
+  def describe_query(query)
+    return unless query.is_a?(Hash) && !query.empty?
+
+    type, spec = query.first
+    spec = {} unless spec.is_a?(Hash)
+    case type.to_s
+    when 'match', 'term'
+      field, value = spec.first
+      value = get(value, :query) || get(value, :value) if value.is_a?(Hash)
+      field ? "{#{type}:{#{field}:#{truncate(value, 20)}}}" : "{#{type}}"
+    when 'bool'
+      clauses = %w[must should filter must_not].select { |clause| get(spec, clause) }
+      clauses.empty? ? '{bool}' : "{bool:[#{clauses.join(',')}]}"
+    when 'query_string'
+      text = get(spec, :query)
+      text ? "{query_string:#{truncate(text, 30)}}" : '{query_string}'
+    when 'range'
+      spec.empty? ? '{range}' : "{range:#{spec.keys.first}}"
+    else
+      "{#{type}}"
+    end
+  end
+
+  def describe_aggs(aggs)
+    return unless aggs.is_a?(Hash)
+
+    types = aggs.values.filter_map do |agg|
+      next unless agg.is_a?(Hash)
+
+      type, spec = agg.find { |key, _| !%w[aggs aggregations].include?(key.to_s) }
+      next unless type
+
+      field = get(spec, :field) if spec.is_a?(Hash)
+      type.to_s == 'terms' && field ? "terms:#{field}" : type.to_s
+    end
+    "{#{types.join(',')}}" unless types.empty?
+  end
+
+  # Counts action lines only; the source line after index, create and update is skipped
+  # unparsed. Reads one line at a time, so a large body is never split into an array.
+  def bulk_details(body)
+    return '' unless body.is_a?(String)
+
+    counts = Hash.new(0)
+    source_line_next = false
+    body.each_line do |line|
+      next if blank?(line)
+
+      if source_line_next
+        source_line_next = false
+        next
+      end
+      action = parse(line)&.keys&.first.to_s
+      next unless BULK_ACTIONS.include?(action)
+
+      counts[action] += 1
+      source_line_next = action != 'delete'
+    end
+    parts = BULK_ACTIONS.filter_map { |action| "#{counts[action]} #{action}" if counts[action].positive? }
+    parts.empty? ? '' : " [#{parts.join(', ')}]"
+  end
+
+  def response_info(response, operation)
+    raw = response.respond_to?(:body) ? response.body : nil
+    fields = RESPONSE_FIELDS.fetch(operation, [])
+    body = parse(raw) || {}
+    info = []
+    info << "took:#{get(body, :took)}ms" if fields.include?('took') && get(body, :took)
+    hits = get(body, :hits) if fields.include?('hits')
+    total = get(hits, :total) if hits.is_a?(Hash)
+    if total.is_a?(Hash)
+      lower_bound = get(total, :relation) == 'gte' # the cluster stopped counting (track_total_hits)
+      total = get(total, :value)
+    end
+    info << "#{'>=' if lower_bound}#{total} hits" if total
+    (fields & %w[created updated deleted]).each { |key| info << "#{key}:#{get(body, key)}" if get(body, key) }
+    # Content-Length, else the size of a body the client kept as a String. The client has
+    # already parsed JSON bodies; re-encoding one would add to the step's time.
+    length = response.headers['content-length'] if response.respond_to?(:headers) && response.headers
+    bytes = length ? length.to_i : (raw.bytesize if raw.is_a?(String))
+    info << "[#{format_bytes(bytes)}]" if bytes.to_i.positive?
+    info.empty? ? '' : "(#{info.join(', ')})"
+  rescue StandardError
+    ''
+  end
+
+  def format_bytes(bytes)
+    return "#{bytes} bytes" if bytes < 1024
+    return "#{(bytes / 1024.0).round(1)}KB" if bytes < 1024 * 1024
+
+    "#{(bytes / (1024.0 * 1024.0)).round(1)}MB"
+  end
+
+  def parse(body)
+    return body if body.is_a?(Hash)
+
+    parsed = JSON.parse(body) if body.is_a?(String)
+    parsed if parsed.is_a?(Hash)
+  rescue JSON::ParserError
+    nil
+  end
+
+  # lstrip, not strip: strip raises on a line with invalid UTF-8.
+  def blank?(line)
+    line.lstrip.empty?
+  end
+
+  # fetch, not []: [] runs a Hash default proc, which can add keys to the caller's
+  # body before the client sends it.
+  def get(hash, key)
+    hash.fetch(key.to_s) { hash.fetch(key.to_sym, nil) }
+  end
+
+  def truncate(value, max)
+    text = value.to_s
+    text.length > max ? "#{text[0, max - 3]}..." : text
   end
 end
 
+# In Rails, wait until every initializer has run.
+if defined?(Rails.application)
+  Rails.application.config.after_initialize { MiniProfilerOpenSearch.install }
+else
+  MiniProfilerOpenSearch.install
+end
 ```
+
+## Notes
+
+- Labels contain index names, document IDs and query values. Only let people who may see that data use the profiler. While a snapshot is recorded with `snapshots_redact_sql_queries` on (the default), the step names from this code keep only operation and index, or method and first path segment for requests the code does not recognize, and the gem hides the text of their rows. The gem's built-in Net::HTTP patch, when active, is not redacted: its nested step keeps the full path and any query string, for example `Net::HTTP GET /products/_doc/42`. To redact the whole tree, turn that patch off; the [Net::HTTP page](https://github.com/MiniProfiler/rack-mini-profiler/wiki/Rails-Integration-for-more-insightful-Net:HTTP-Request-Profiling) replaces it.
+- Only requests made in the thread or fiber that serves the page are shown; requests from background threads, thread pools or child fibers get no step or row.
+- Each transport call is one row: every page of a paginated search (`from`/`size`, `search_after` or a scroll) gets its own row. Retries made by the transport (`retry_on_failure`) happen inside one call, so they stay in one row whose time includes them. On rack-mini-profiler versions that count database round trips, each row counts as one.
+- A transport exception gets a row ending in `error:<exception class>` and is re-raised to the client library, which may handle it itself: by default `exists` returns false for a missing document, yet its row shows the error. A status the request ignores, as with `ignore: 404`, raises nothing and gets a normal row. Bulk and msearch responses with per-item failures return normally and record no error.
+- The first call through a new `OpenSearch::Client` also shows a `GET /` row: the client checks the cluster's version once before its first request (`OpenSearch::Aws::Sigv4Client` skips this check).
+- Requests the code does not recognize are labeled with method and path, without the query string, for example `GET /_cluster/health` or `POST /_search/scroll`.
+- An ordinary `client.create` without an ID sends the same `POST /products/_doc` request as `index`, so it is labeled `index`. A request with `op_type=create` is labeled `create`.
+- Only `OpenSearch::Transport::Client` is patched. `OpenSearch::Client` forwards `perform_request` to it through `method_missing`, so patching both counted every request twice.
+- When the gem's built-in Net::HTTP patch is active and the client uses Net::HTTP, each `Net::HTTP#request` call adds a nested step, for example `Net::HTTP POST /products/_search`. An OpenSearch step can contain zero, one or several of them; another Faraday adapter adds none. They record no SQL row, so the count stays one per transport call. The [Net::HTTP page](https://github.com/MiniProfiler/rack-mini-profiler/wiki/Rails-Integration-for-more-insightful-Net:HTTP-Request-Profiling) skips requests made inside an `OpenSearch: ` or `DynamoDB: ` step, so with it and the [DynamoDB page](https://github.com/MiniProfiler/rack-mini-profiler/wiki/Rails-Integration-for-DynamoDB-Profiling) installed, each call still shows up once.
